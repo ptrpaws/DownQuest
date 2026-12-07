@@ -178,3 +178,62 @@
 .custom-link:hover {
   color: #0082fb;
 }
+
+.asset-group {
+    margin-top: 12px;
+    padding: 10px 12px;
+    border: 1px solid #ddd;
+    border-radius: 8px;
+    background-color: #f9f9f9;
+}
+
+.asset-group-header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 600;
+}
+
+.asset-group-details {
+    margin-top: 8px;
+}
+
+.asset-group-details summary {
+    cursor: pointer;
+    color: #555;
+    font-size: 0.9em;
+    user-select: none;
+}
+
+.asset-file-list {
+    margin-top: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.asset-file-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 0.9em;
+    cursor: pointer;
+}
+
+.asset-file-name {
+    flex-grow: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.asset-file-size {
+    color: #555;
+    flex-shrink: 0;
+}
+
+.modal-actions {
+    margin-top: 16px;
+    display: flex;
+    gap: 10px;
+}

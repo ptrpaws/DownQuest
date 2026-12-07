@@ -1018,83 +1018,82 @@ async function downloadBuild(binaryId, versionCode, obbId) {
             await downloadMobileFiles(singleFiles);
             return;
           }
-          const requestData = buildAppBinaryInfoRequestData(
-            applicationID,
+
+          const binaryAssets = await fetchBinaryAssets(
+            binaryId,
             versionCode,
+            obbId,
+            accessToken,
           );
-          sendGraphQLRequest(requestData)
-            .then(async (response) => {
-              const binary = findMatchingBinary(
-                response,
-                binaryId,
-                versionCode,
-              );
-              const mainBinaryId = binary != null ? binary.id : binaryId;
-              const mainUrl = getDownloadURI(mainBinaryId);
-              const mainFile = await probeDownloadHeader(mainUrl, true);
-              if (!mainFile) return;
+          const mainBinaryId = binaryAssets?.mainBinary?.id || binaryId;
+          const mainUrl = getDownloadURI(mainBinaryId);
+          const mainFile = await probeDownloadHeader(mainUrl, true);
+          if (!mainFile) return;
 
-              const filesToDownload = [
-                {
-                  url: mainUrl,
-                  filename: mainFile.fileName,
+          const mainItem = {
+            url: mainUrl,
+            filename: mainFile.fileName || binaryAssets?.mainBinary?.fileName || null,
+            fileName:
+              mainFile.fileName ||
+              binaryAssets?.mainBinary?.fileName ||
+              `app_${mainBinaryId}.apk`,
+            size:
+              Number(mainFile.contentLength) ||
+              binaryAssets?.mainBinary?.size ||
+              0,
+            important: true,
+            alreadyVerified: true,
+          };
+
+          const resolvedObb = binaryAssets?.obbBinary;
+          const resolvedObbId = resolvedObb?.id || obbId;
+          const obbItem =
+            resolvedObbId != null
+              ? {
+                  url: resolvedObb?.uri
+                    ? appendAccessToken(resolvedObb.uri, accessToken)
+                    : getDownloadURI(resolvedObbId),
+                  filename: resolvedObb?.fileName || null,
+                  fileName:
+                    resolvedObb?.fileName || `obb_${resolvedObbId}.obb`,
+                  size: resolvedObb?.size || 0,
                   important: true,
-                  alreadyVerified: true,
-                },
-              ];
-
-              if (obbId != null) {
-                filesToDownload.push({
-                  url: getDownloadURI(obbId),
-                  important: true,
-                });
-              }
-
-              const edges = binary?.asset_files?.edges || [];
-              const seenIds = new Set([String(mainBinaryId)]);
-              if (obbId != null) seenIds.add(String(obbId));
-
-              edges.forEach((edge) => {
-                const node = edge?.node;
-                if (!node?.uri) return;
-
-                const assetId = extractAssetId(node.uri);
-                if (assetId && seenIds.has(assetId)) return;
-                if (assetId) seenIds.add(assetId);
-
-                if (
-                  node.file_name &&
-                  node.file_name.toLowerCase().endsWith(".apk") &&
-                  node.file_name === mainFile.fileName &&
-                  String(node.size) === String(mainFile.contentLength)
-                ) {
-                  return;
                 }
+              : null;
 
-                filesToDownload.push({
-                  url: appendAccessToken(node.uri, accessToken),
-                  filename: node.file_name || null,
-                  important: false,
-                });
-              });
+          const appAssets = (binaryAssets?.assets || [])
+            .filter((asset) => !asset.isDlc && asset.uri)
+            .filter(
+              (asset) =>
+                !isDuplicateApkAsset(asset.fileName, asset.size, {
+                  fileName: mainItem.filename,
+                  size: mainItem.size,
+                }),
+            )
+            .map((asset) => ({
+              url: appendAccessToken(asset.uri, accessToken),
+              filename: asset.fileName,
+              fileName: asset.fileName,
+              size: asset.size || 0,
+              isRequired: asset.isRequired,
+              important: false,
+            }));
 
-              await downloadMobileFiles(filesToDownload);
-            })
-            .catch(async (error) => {
-              console.error("Failed to fetch app binary info:", error);
-              const fallbackFiles = [];
-              if (obbId != null) {
-                fallbackFiles.push({
-                  url: getDownloadURI(obbId),
-                  important: true,
-                });
-              }
-              fallbackFiles.push({
-                url: getDownloadURI(binaryId),
-                important: true,
-              });
-              await downloadMobileFiles(fallbackFiles);
-            });
+          if (appAssets.length === 0) {
+            const directFiles = [mainItem];
+            if (obbItem) directFiles.push(obbItem);
+            await downloadMobileFiles(directFiles);
+            return;
+          }
+
+          const requiredFiles = [mainItem];
+          if (obbItem) requiredFiles.push(obbItem);
+          appAssets.forEach((asset) => {
+            if (asset.isRequired) requiredFiles.push(asset);
+          });
+          const optionalFiles = appAssets.filter((asset) => !asset.isRequired);
+
+          showAssetSelectionModal({ requiredFiles, optionalFiles });
         }
       } catch (error) {
         console.error("Network error:", error);
@@ -1416,6 +1415,168 @@ function openFilesInTabs(files) {
     } else {
       openURI(file.url, Boolean(file.important));
     }
+  });
+}
+
+function formatFileSize(bytes) {
+  const num = Number(bytes) || 0;
+  if (num <= 0) return "";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let value = num;
+  let unitIndex = 0;
+  while (value >= 1024 && unitIndex < units.length - 1) {
+    value /= 1024;
+    unitIndex++;
+  }
+  const decimals = unitIndex >= 2 ? 2 : unitIndex === 1 ? 1 : 0;
+  return `${value.toFixed(decimals)} ${units[unitIndex]}`;
+}
+
+function showAssetSelectionModal({ requiredFiles, optionalFiles }) {
+  const selections = [];
+  let downloadsPermissionReady = false;
+  hasDownloadsPermission().then((granted) => {
+    downloadsPermissionReady = granted;
+  });
+
+  showModal("Select files to download", (header, content, closeModal) => {
+    header.textContent =
+      "Choose which files to download for this version. Required files are selected by default.";
+
+    const updateButtonLabel = () => {
+      const selected = selections.filter((entry) => entry.checkbox.checked);
+      const totalSize = selected.reduce(
+        (sum, entry) => sum + (entry.file.size || 0),
+        0,
+      );
+      const sizePart = totalSize > 0 ? `, ${formatFileSize(totalSize)}` : "";
+      downloadBtn.disabled = selected.length === 0;
+      downloadBtn.textContent = `Download selected (${selected.length} ${selected.length === 1 ? "file" : "files"}${sizePart})`;
+    };
+
+    const buildGroup = (title, files, defaultChecked) => {
+      if (!files || files.length === 0) return;
+
+      const group = document.createElement("div");
+      group.className = "asset-group";
+
+      const groupHeader = document.createElement("label");
+      groupHeader.className = "asset-group-header";
+
+      const groupCheckbox = document.createElement("input");
+      groupCheckbox.type = "checkbox";
+      groupCheckbox.checked = defaultChecked;
+
+      const groupSize = files.reduce((sum, f) => sum + (f.size || 0), 0);
+      const sizeText = groupSize > 0 ? `, ${formatFileSize(groupSize)}` : "";
+      const groupLabel = document.createElement("span");
+      groupLabel.textContent = `${title} (${files.length} ${files.length === 1 ? "file" : "files"}${sizeText})`;
+
+      groupHeader.appendChild(groupCheckbox);
+      groupHeader.appendChild(groupLabel);
+      group.appendChild(groupHeader);
+
+      const details = document.createElement("details");
+      details.className = "asset-group-details";
+      if (files.length <= 10) {
+        details.open = true;
+      }
+
+      const summary = document.createElement("summary");
+      summary.textContent = `Show ${files.length} ${files.length === 1 ? "file" : "files"}`;
+      details.appendChild(summary);
+
+      const list = document.createElement("div");
+      list.className = "asset-file-list";
+
+      const groupCheckboxes = [];
+      const syncGroupCheckbox = () => {
+        const checkedCount = groupCheckboxes.filter((cb) => cb.checked).length;
+        groupCheckbox.checked = checkedCount === groupCheckboxes.length;
+        groupCheckbox.indeterminate =
+          checkedCount > 0 && checkedCount < groupCheckboxes.length;
+      };
+
+      files.forEach((file) => {
+        const row = document.createElement("label");
+        row.className = "asset-file-row";
+
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.checked = defaultChecked;
+        cb.addEventListener("change", () => {
+          syncGroupCheckbox();
+          updateButtonLabel();
+        });
+        groupCheckboxes.push(cb);
+        selections.push({ checkbox: cb, file });
+
+        const nameSpan = document.createElement("span");
+        nameSpan.className = "asset-file-name";
+        nameSpan.textContent = file.fileName || file.filename || "file";
+        nameSpan.title = nameSpan.textContent;
+
+        const sizeSpan = document.createElement("span");
+        sizeSpan.className = "asset-file-size";
+        sizeSpan.textContent = formatFileSize(file.size);
+
+        row.appendChild(cb);
+        row.appendChild(nameSpan);
+        row.appendChild(sizeSpan);
+        list.appendChild(row);
+      });
+
+      groupCheckbox.addEventListener("change", () => {
+        groupCheckboxes.forEach((cb) => {
+          cb.checked = groupCheckbox.checked;
+        });
+        groupCheckbox.indeterminate = false;
+        updateButtonLabel();
+      });
+
+      details.appendChild(list);
+      group.appendChild(details);
+      content.appendChild(group);
+    };
+
+    buildGroup("Required files", requiredFiles, true);
+    buildGroup("Optional files", optionalFiles, false);
+
+    const actions = document.createElement("div");
+    actions.className = "modal-actions";
+
+    const downloadBtn = document.createElement("button");
+    downloadBtn.className = "custom-button";
+    downloadBtn.addEventListener("click", () => {
+      const selectedFiles = selections
+        .filter((entry) => entry.checkbox.checked)
+        .map((entry) => entry.file);
+      if (selectedFiles.length === 0) return;
+
+      // Request downloads permission synchronously while user gesture is active
+      const needsPermPrompt =
+        selectedFiles.length > 1 && !downloadsPermissionReady;
+      const permPromise = needsPermPrompt
+        ? requestDownloadsPermission()
+        : Promise.resolve(downloadsPermissionReady);
+
+      closeModal();
+      permPromise.then(async (granted) => {
+        if (granted) {
+          const res = await downloadFilesViaAPI(selectedFiles);
+          if (res.ok) return;
+        }
+        if (selectedFiles.length === 1) {
+          await downloadMobileFiles(selectedFiles);
+        } else {
+          openFilesInTabs(selectedFiles);
+        }
+      });
+    });
+
+    actions.appendChild(downloadBtn);
+    content.appendChild(actions);
+    updateButtonLabel();
   });
 }
 
