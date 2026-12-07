@@ -168,18 +168,33 @@ function createFloatingButtons() {
 async function handleDLCButtonClick() {
   if (silentLoginPromise) await silentLoginPromise;
   if (!hasValidUserToken && (await getUserAccessToken())) {
+    channelDataCache = null;
     dlcDataCache = null;
+    versionDataCache = {};
+    binaryAssetsCache = {};
+    dlcFileNameMapCache = null;
+    versionDlcCache = {};
   }
-  if (!dlcDataCache) await fetchDLCData();
+  await Promise.all([
+    !dlcDataCache ? fetchDLCData() : Promise.resolve(),
+    !channelDataCache ? fetchChannelData() : Promise.resolve(),
+  ]);
 }
 
 async function handleDowngradeButtonClick() {
   if (silentLoginPromise) await silentLoginPromise;
   if (!hasValidUserToken && (await getUserAccessToken())) {
     channelDataCache = null;
+    dlcDataCache = null;
     versionDataCache = {};
+    binaryAssetsCache = {};
+    dlcFileNameMapCache = null;
+    versionDlcCache = {};
   }
-  if (!channelDataCache) await fetchChannelData();
+  await Promise.all([
+    !channelDataCache ? fetchChannelData() : Promise.resolve(),
+    !dlcDataCache ? fetchDLCData() : Promise.resolve(),
+  ]);
 }
 
 function getUserAccessToken() {
@@ -436,6 +451,9 @@ function createLoginNotice(suffixText, onLoginSuccess) {
       channelDataCache = null;
       dlcDataCache = null;
       versionDataCache = {};
+      binaryAssetsCache = {};
+      dlcFileNameMapCache = null;
+      versionDlcCache = {};
       if (onLoginSuccess) onLoginSuccess();
     } else {
       loginLink.textContent = "Log in";
@@ -445,58 +463,266 @@ function createLoginNotice(suffixText, onLoginSuccess) {
   return notice;
 }
 
-function displayDLCs(header, content) {
+function collectVersionOptions() {
+  const options = [];
+  const seenIds = new Set();
+
+  if (latestSupportedBinary?.id) {
+    seenIds.add(String(latestSupportedBinary.id));
+    const latestLabel = latestSupportedBinary.version
+      ? `Latest (${latestSupportedBinary.version})`
+      : "Latest version";
+    options.push({
+      label: latestLabel,
+      version: latestSupportedBinary,
+    });
+  } else {
+    options.push({ label: "Latest version", version: null });
+  }
+
+  (channelDataCache || []).forEach((channel) => {
+    const list = versionDataCache[channel.id] || [];
+    list.forEach((v) => {
+      if (!v || !v.id || seenIds.has(String(v.id))) return;
+      seenIds.add(String(v.id));
+      const verText =
+        v.version && v.version !== "N/A"
+          ? v.version
+          : `Code ${v.versionCode || v.id}`;
+      options.push({
+        label: `[${channel.name}] ${verText}`,
+        version: v,
+      });
+    });
+  });
+
+  return options;
+}
+
+function displayDLCs(header, content, initialVersion = null) {
   header.textContent = "";
   while (content.firstChild) {
     content.removeChild(content.firstChild);
   }
+
   if (!hasValidUserToken) {
     header.appendChild(
       createLoginNotice(
-        ". Sign in to download DLCs and see which ones you own.",
+        ". Sign in to download DLCs, pick older versions, and see which ones you own.",
         async () => {
-          await fetchDLCData();
-          displayDLCs(header, content);
+          await Promise.all([fetchChannelData(), fetchDLCData()]);
+          displayDLCs(header, content, initialVersion);
         },
       ),
     );
   }
-  const dlcSection = document.createElement("div");
-  dlcSection.className = "dlc-list";
 
   if (!dlcs || dlcs.length === 0) {
+    const dlcSection = document.createElement("div");
+    dlcSection.className = "dlc-list";
     const noDLCMessage = document.createElement("div");
     noDLCMessage.className = "no-dlc-message";
     noDLCMessage.innerText = "No DLCs available for this game.";
     dlcSection.appendChild(noDLCMessage);
-  } else {
-    dlcs.forEach((dlc) => {
-      if (!dlc || !dlc[1]) return;
-
-      const dlcItem = document.createElement("div");
-      dlcItem.className = "list-item";
-
-      const infoDiv = document.createElement("div");
-      infoDiv.className = "list-item-info";
-      infoDiv.textContent = dlc[2] || `DLC ID: ${dlc[1]}`;
-      if (hasValidUserToken && dlc[4]) {
-        const ownedSpan = document.createElement("span");
-        ownedSpan.textContent = "Owned";
-        infoDiv.appendChild(ownedSpan);
-      }
-      dlcItem.appendChild(infoDiv);
-
-      const downloadButton = createDownloadButton(dlc);
-      if (downloadButton) {
-        dlcItem.appendChild(downloadButton);
-      }
-      dlcSection.appendChild(dlcItem);
-    });
+    content.appendChild(dlcSection);
+    return;
   }
-  content.appendChild(dlcSection);
+
+  let selectedVersion = hasValidUserToken ? initialVersion : null;
+  let ownedOnly = false;
+  let renderSeq = 0;
+
+  const controls = document.createElement("div");
+  controls.className = "dlc-controls";
+
+  if (appPlatform !== "PC") {
+    const versionLabel = document.createElement("label");
+    versionLabel.textContent = "Version:";
+
+    const versionSelect = document.createElement("select");
+    versionSelect.className = "dropdown";
+
+    if (!hasValidUserToken) {
+      const opt = document.createElement("option");
+      opt.textContent = "Latest version (sign in for older versions)";
+      versionSelect.appendChild(opt);
+      versionSelect.disabled = true;
+    } else {
+      const versionOptions = collectVersionOptions();
+      if (
+        selectedVersion?.id &&
+        !versionOptions.some(
+          (o) => o.version && String(o.version.id) === String(selectedVersion.id),
+        )
+      ) {
+        const customLabel = selectedVersion.version
+          ? `${selectedVersion.version}`
+          : `Code ${selectedVersion.versionCode || selectedVersion.id}`;
+        versionOptions.push({ label: customLabel, version: selectedVersion });
+      }
+
+      versionOptions.forEach((optData, idx) => {
+        const opt = document.createElement("option");
+        opt.value = String(idx);
+        opt.textContent = optData.label;
+        if (
+          selectedVersion?.id &&
+          optData.version &&
+          String(optData.version.id) === String(selectedVersion.id)
+        ) {
+          opt.selected = true;
+        }
+        versionSelect.appendChild(opt);
+      });
+
+      versionSelect.addEventListener("change", () => {
+        const picked = versionOptions[Number(versionSelect.value)];
+        selectedVersion = picked ? picked.version : null;
+        renderList();
+      });
+    }
+
+    controls.appendChild(versionLabel);
+    controls.appendChild(versionSelect);
+  }
+
+  const hasAnyOwned = hasValidUserToken && dlcs.some((d) => d && d[4]);
+  if (hasAnyOwned) {
+    const ownedLabel = document.createElement("label");
+    ownedLabel.className = "dlc-filter-label";
+
+    const ownedCheckbox = document.createElement("input");
+    ownedCheckbox.type = "checkbox";
+    ownedCheckbox.checked = ownedOnly;
+    ownedCheckbox.addEventListener("change", () => {
+      ownedOnly = ownedCheckbox.checked;
+      renderList();
+    });
+
+    ownedLabel.appendChild(ownedCheckbox);
+    ownedLabel.appendChild(document.createTextNode("Owned only"));
+    controls.appendChild(ownedLabel);
+  }
+
+  if (controls.childNodes.length > 0) {
+    header.appendChild(controls);
+  }
+
+  const renderList = async () => {
+    const seq = ++renderSeq;
+    while (content.firstChild) {
+      content.removeChild(content.firstChild);
+    }
+
+    const loading = document.createElement("div");
+    loading.className = "no-dlc-message";
+    loading.textContent = "Loading DLCs...";
+    content.appendChild(loading);
+
+    const { requiresLogin, items, unlisted } =
+      await fetchDLCsForVersion(selectedVersion);
+    if (seq !== renderSeq) return;
+
+    while (content.firstChild) {
+      content.removeChild(content.firstChild);
+    }
+
+    const dlcSection = document.createElement("div");
+    dlcSection.className = "dlc-list";
+
+    if (requiresLogin) {
+      const msg = document.createElement("div");
+      msg.className = "no-dlc-message";
+      msg.textContent = "Sign in to view DLCs for older versions.";
+      dlcSection.appendChild(msg);
+      content.appendChild(dlcSection);
+      return;
+    }
+
+    const filteredItems = ownedOnly
+      ? items.filter((dlc) => dlc && dlc[4])
+      : items;
+
+    if (filteredItems.length === 0 && (ownedOnly || unlisted.length === 0)) {
+      const noDLCMessage = document.createElement("div");
+      noDLCMessage.className = "no-dlc-message";
+      noDLCMessage.textContent = ownedOnly
+        ? "No owned DLCs found for this version."
+        : "No DLCs found for this version.";
+      dlcSection.appendChild(noDLCMessage);
+    } else {
+      filteredItems.forEach((dlc) => {
+        if (!dlc || !dlc[1]) return;
+
+        const dlcItem = document.createElement("div");
+        dlcItem.className = "list-item";
+
+        const infoDiv = document.createElement("div");
+        infoDiv.className = "list-item-info";
+        infoDiv.textContent = dlc[2] || `DLC ID: ${dlc[1]}`;
+        if (hasValidUserToken && dlc[4]) {
+          const ownedSpan = document.createElement("span");
+          ownedSpan.textContent = "Owned";
+          infoDiv.appendChild(ownedSpan);
+        }
+        dlcItem.appendChild(infoDiv);
+
+        const downloadButton = createDownloadButton(dlc, items);
+        if (downloadButton) {
+          dlcItem.appendChild(downloadButton);
+        }
+        dlcSection.appendChild(dlcItem);
+      });
+    }
+
+    if (!ownedOnly && unlisted.length > 0) {
+      const group = document.createElement("div");
+      group.className = "asset-group";
+
+      const details = document.createElement("details");
+      details.className = "asset-group-details";
+
+      const summary = document.createElement("summary");
+      summary.textContent = `Other DLC files (${unlisted.length} ${unlisted.length === 1 ? "file" : "files"})`;
+      details.appendChild(summary);
+
+      const list = document.createElement("div");
+      list.className = "dlc-list";
+      unlisted.forEach((item) => {
+        const row = document.createElement("div");
+        row.className = "list-item";
+
+        const infoDiv = document.createElement("div");
+        infoDiv.className = "list-item-info";
+        infoDiv.textContent = item.fileName;
+        if (item.size > 0) {
+          const sizeSpan = document.createElement("span");
+          sizeSpan.textContent = formatFileSize(item.size);
+          infoDiv.appendChild(sizeSpan);
+        }
+        row.appendChild(infoDiv);
+
+        const dlBtn = document.createElement("button");
+        dlBtn.className = "custom-button";
+        dlBtn.textContent = "Download";
+        dlBtn.addEventListener("click", () => downloadBuild(item.id));
+        row.appendChild(dlBtn);
+
+        list.appendChild(row);
+      });
+
+      details.appendChild(list);
+      group.appendChild(details);
+      dlcSection.appendChild(group);
+    }
+
+    content.appendChild(dlcSection);
+  };
+
+  renderList();
 }
 
-function createDownloadButton(dlc) {
+function createDownloadButton(dlc, sourceList = dlcs) {
   if (!dlc || !dlc[0]) return null;
 
   if (dlc[0] === "asset" && dlc[3]) {
@@ -523,7 +749,7 @@ function createDownloadButton(dlc) {
 
         let itemsFound = false;
         dlc[3].forEach((id) => {
-          const matchingDLC = dlcs.find((tmpDLC) => tmpDLC && tmpDLC[1] === id && tmpDLC[0] === "asset");
+          const matchingDLC = sourceList.find((tmpDLC) => tmpDLC && tmpDLC[1] === id && tmpDLC[0] === "asset");
           if (matchingDLC && matchingDLC[3]) {
             itemsFound = true;
             createVersion(
@@ -855,15 +1081,34 @@ function createVersion(parentContainer, version, changeLog, id, obb, versionCode
     infoDiv.appendChild(changeLogSpan);
   }
 
+  const actionsDiv = document.createElement("div");
+  actionsDiv.className = "list-item-actions";
+
+  if (appPlatform !== "PC" && versionCode != null && dlcs && dlcs.length > 0) {
+    const dlcButton = document.createElement("button");
+    dlcButton.className = "custom-button";
+    dlcButton.innerText = "DLCs";
+    dlcButton.addEventListener("click", () => {
+      showModal(
+        "DLC Downloads",
+        (header, content) =>
+          displayDLCs(header, content, { id, version, versionCode, obb }),
+        true,
+      );
+    });
+    actionsDiv.appendChild(dlcButton);
+  }
+
   const downloadButton = document.createElement("button");
   downloadButton.className = "custom-button";
   downloadButton.innerText = "Download";
   downloadButton.addEventListener("click", () => {
     downloadBuild(id, versionCode, obb ? obb.id : null);
   });
+  actionsDiv.appendChild(downloadButton);
 
   versionRow.appendChild(infoDiv);
-  versionRow.appendChild(downloadButton);
+  versionRow.appendChild(actionsDiv);
 
   parentContainer.appendChild(versionRow);
 }
