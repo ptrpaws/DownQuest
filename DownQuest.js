@@ -10,6 +10,8 @@ let channelDataCache = null;
 let dlcDataCache = null;
 let versionDataCache = {};
 let binaryAssetsCache = {};
+let dlcFileNameMapCache = null;
+let versionDlcCache = {};
 let currentUrl = "";
 
 let isDragging = false;
@@ -37,6 +39,8 @@ function handleURLChange(newUrl) {
     dlcDataCache = null;
     versionDataCache = {};
     binaryAssetsCache = {};
+    dlcFileNameMapCache = null;
+    versionDlcCache = {};
     clearExistingButtons();
   }
 
@@ -1344,6 +1348,150 @@ async function fetchBinaryAssets(binaryId, versionCode, obbId, token) {
   });
   binaryAssetsCache[cacheKey] = normalized;
   return normalized;
+}
+
+function buildDlcFileNameMap(latestAssets, dlcList) {
+  const assetIdToDlc = new Map();
+  (dlcList || []).forEach((dlc) => {
+    if (dlc && dlc[0] === "asset" && dlc[3]) {
+      assetIdToDlc.set(String(dlc[3]), {
+        id: dlc[1],
+        name: dlc[2],
+        owned: Boolean(dlc[4]),
+      });
+    }
+  });
+
+  const fileNameMap = new Map();
+  (latestAssets?.assets || []).forEach((asset) => {
+    if (!asset?.id || !asset?.fileName) return;
+    const matched = assetIdToDlc.get(String(asset.id));
+    if (matched) {
+      fileNameMap.set(asset.fileName, matched);
+    }
+  });
+  return fileNameMap;
+}
+
+function buildVersionDlcList({ versionAssets, dlcList, dlcFileNameMap }) {
+  const mappedAssets = [];
+  const unlisted = [];
+  const availableIapIds = new Set();
+
+  (versionAssets?.assets || []).forEach((asset) => {
+    if (!asset?.id) return;
+    const mapped = asset.fileName ? dlcFileNameMap.get(asset.fileName) : null;
+    if (mapped) {
+      availableIapIds.add(mapped.id);
+      mappedAssets.push([
+        "asset",
+        mapped.id,
+        mapped.name,
+        String(asset.id),
+        mapped.owned,
+        asset.size || 0,
+      ]);
+    } else if (asset.isDlc) {
+      unlisted.push({
+        id: String(asset.id),
+        fileName: asset.fileName || `asset_${asset.id}`,
+        size: asset.size || 0,
+        uri: asset.uri || null,
+      });
+    }
+  });
+
+  const bundles = [];
+  (dlcList || []).forEach((dlc) => {
+    if (!dlc || dlc[0] !== "bundle" || !Array.isArray(dlc[3])) return;
+    const matchingItems = dlc[3].filter((itemId) =>
+      availableIapIds.has(itemId),
+    );
+    if (matchingItems.length > 0) {
+      bundles.push(["bundle", dlc[1], dlc[2], matchingItems, Boolean(dlc[4])]);
+    }
+  });
+
+  return {
+    items: [...bundles, ...mappedAssets],
+    unlisted,
+  };
+}
+
+async function getDlcFileNameMap(token) {
+  if (dlcFileNameMapCache) return dlcFileNameMapCache;
+  if (!latestSupportedBinary?.id || !token) return new Map();
+
+  if (!dlcDataCache) await fetchDLCData();
+  const latestAssets = await fetchBinaryAssets(
+    latestSupportedBinary.id,
+    latestSupportedBinary.versionCode,
+    null,
+    token,
+  );
+  dlcFileNameMapCache = buildDlcFileNameMap(latestAssets, dlcs);
+  return dlcFileNameMapCache;
+}
+
+async function fetchDLCsForVersion(version) {
+  if (!dlcDataCache) await fetchDLCData();
+
+  if (
+    !version ||
+    !version.id ||
+    appPlatform === "PC" ||
+    (latestSupportedBinary &&
+      String(version.id) === String(latestSupportedBinary.id))
+  ) {
+    return {
+      requiresLogin: false,
+      items: dlcs || [],
+      unlisted: [],
+    };
+  }
+
+  const cacheKey = String(version.id);
+  if (versionDlcCache[cacheKey]) {
+    return versionDlcCache[cacheKey];
+  }
+
+  const token = await getUserAccessToken();
+  if (!token) {
+    return {
+      requiresLogin: true,
+      items: [],
+      unlisted: [],
+    };
+  }
+
+  const [dlcFileNameMap, versionAssets] = await Promise.all([
+    getDlcFileNameMap(token),
+    fetchBinaryAssets(
+      version.id,
+      version.versionCode,
+      version.obb?.id ?? null,
+      token,
+    ),
+  ]);
+
+  if (!versionAssets) {
+    return {
+      requiresLogin: false,
+      items: [],
+      unlisted: [],
+    };
+  }
+
+  const result = {
+    requiresLogin: false,
+    ...buildVersionDlcList({
+      versionAssets,
+      dlcList: dlcs,
+      dlcFileNameMap,
+    }),
+  };
+  versionDlcCache[cacheKey] = result;
+  return result;
 }
 
 function extractAssetId(uri) {
