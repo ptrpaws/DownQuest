@@ -1002,7 +1002,7 @@ async function openURI(uri, important) {
       };
     } else {
       console.info(
-        "Couldn't access " + uri + " because you probably haven't purchased it",
+        "Couldn't access download link because you probably haven't purchased it",
       );
       if (important) {
         const customContent = (header, _) => {
