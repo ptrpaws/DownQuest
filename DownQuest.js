@@ -866,31 +866,40 @@ async function downloadBuild(binaryId, versionCode, obbId) {
           if (obbId != null) {
             openURI(getDownloadURI(obbId), true);
           }
+          if (versionCode == null) {
+            openURI(getDownloadURI(binaryId), true);
+            return;
+          }
           const requestData = buildAppBinaryInfoRequestData(
             applicationID,
             versionCode,
           );
           sendGraphQLRequest(requestData)
             .then((response) => {
-              const binary = response.data.app_binary_info.info[0].binary;
+              const binary = findMatchingBinary(
+                response,
+                binaryId,
+                versionCode,
+              );
               if (binary != null) {
-                const edges = binary.asset_files.edges;
+                const edges = binary.asset_files?.edges || [];
                 if (edges.length < 1) {
-                  openURI(getDownloadURI(binaryId), true);
+                  openURI(getDownloadURI(binary.id), true);
                 } else {
                   openURI(getDownloadURI(binary.id), true);
                   edges.forEach((edge) => {
-                    openURI(
-                      `${edge.node.uri}&access_token=${accessToken}`,
-                      false,
-                    );
+                    if (!edge?.node?.uri) return;
+                    openURI(appendAccessToken(edge.node.uri, accessToken), false);
                   });
                 }
               } else {
                 openURI(getDownloadURI(binaryId), true);
               }
             })
-            .catch();
+            .catch((error) => {
+              console.error("Failed to fetch app binary info:", error);
+              openURI(getDownloadURI(binaryId), true);
+            });
         }
       } catch (error) {
         console.error("Network error:", error);
@@ -915,6 +924,25 @@ async function downloadBuild(binaryId, versionCode, obbId) {
       showModal("No access_token found", customContent);
     }
   });
+}
+
+function findMatchingBinary(response, binaryId, versionCode) {
+  const entries = response?.data?.app_binary_info?.info || [];
+  const binaries = entries.map((entry) => entry?.binary).filter(Boolean);
+  if (binaries.length === 0) return null;
+
+  const byId = binaries.find((bin) => String(bin.id) === String(binaryId));
+  if (byId) return byId;
+
+  const byVersion = binaries.filter(
+    (bin) => String(bin.version_code) === String(versionCode),
+  );
+  return byVersion.length === 1 ? byVersion[0] : null;
+}
+
+function appendAccessToken(uri, token) {
+  const separator = uri.includes("?") ? "&" : "?";
+  return `${uri}${separator}access_token=${token}`;
 }
 
 function buildAppBinaryInfoRequestData(appId, versionCode) {
