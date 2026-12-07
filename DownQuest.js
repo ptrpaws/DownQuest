@@ -78,20 +78,21 @@ function shouldShowButtons(pathSegments) {
     if (pathSegments.length < 3) return false;
     if (["view", "section", "search"].includes(secondSegment)) return false;
   }
-  return true;
+  return determineApplicationID(pathSegments) !== null;
 }
 
 function determineApplicationID(pathSegments) {
+  let candidate = null;
   if (pathSegments.length > 1 && pathSegments[1] === "pcvr") {
     if (pathSegments.length >= 4) {
-      return pathSegments[3];
+      candidate = pathSegments[3];
     }
   } else {
     if (pathSegments.length >= 3) {
-      return pathSegments[2];
+      candidate = pathSegments[2];
     }
   }
-  return null;
+  return candidate && /^\d+$/.test(candidate) ? candidate : null;
 }
 
 function clearExistingButtons() {
