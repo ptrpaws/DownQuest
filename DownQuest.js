@@ -1,6 +1,7 @@
 const oculusStoreAccessToken = "OC|752908224809889|";
 let accessToken = "";
 let hasValidUserToken = false;
+let silentLoginPromise = null;
 let applicationID = null;
 let dlcs = [];
 let channelDataCache = null;
@@ -44,9 +45,20 @@ function handleURLChange(newUrl) {
 
   applicationID = determineApplicationID(pathSegments);
   if (applicationID) {
-    if (!dlcDataCache) fetchDLCData();
-    if (!channelDataCache) fetchChannelData();
+    preloadAppData(applicationID);
   }
+}
+
+async function preloadAppData(targetAppId) {
+  if (!(await getUserAccessToken())) {
+    silentLoginPromise = requestOculusLogin({ silent: true }).finally(() => {
+      silentLoginPromise = null;
+    });
+    await silentLoginPromise;
+  }
+  if (applicationID !== targetAppId) return;
+  if (!dlcDataCache) fetchDLCData();
+  if (!channelDataCache) fetchChannelData();
 }
 
 function getPathSegments() {
@@ -144,6 +156,7 @@ function createFloatingButtons() {
 }
 
 async function handleDLCButtonClick() {
+  if (silentLoginPromise) await silentLoginPromise;
   if (!hasValidUserToken && (await getUserAccessToken())) {
     dlcDataCache = null;
   }
@@ -151,6 +164,7 @@ async function handleDLCButtonClick() {
 }
 
 async function handleDowngradeButtonClick() {
+  if (silentLoginPromise) await silentLoginPromise;
   if (!hasValidUserToken && (await getUserAccessToken())) {
     channelDataCache = null;
     versionDataCache = {};
@@ -168,6 +182,44 @@ function getUserAccessToken() {
       resolve(response || null);
     });
   });
+}
+
+function requestOculusLogin({ forceRefresh = false, silent = false } = {}) {
+  return new Promise((resolve) => {
+    chrome.runtime.sendMessage(
+      { message: "loginToOculus", forceRefresh, silent },
+      (response) => {
+        if (chrome.runtime.lastError) {
+          resolve(null);
+          return;
+        }
+        resolve(response?.token || null);
+      },
+    );
+  });
+}
+
+async function ensureAccessToken({ forceRefresh = false } = {}) {
+  let token = forceRefresh ? null : await getUserAccessToken();
+  if (token) return token;
+
+  let closeAuthModal = null;
+  showModal(
+    "Logging in...",
+    (header, _content, closeModal) => {
+      closeAuthModal = closeModal;
+      header.textContent =
+        "Checking your Oculus login in the background. If a login tab opens, sign in and it will close automatically.";
+    },
+    true,
+  );
+
+  token = await requestOculusLogin({ forceRefresh, silent: false });
+  if (closeAuthModal) closeAuthModal();
+  if (token) {
+    hasValidUserToken = true;
+  }
+  return token;
 }
 
 async function sendGraphQLWithFallback({ variables, doc_id }) {
@@ -285,7 +337,7 @@ function buildGraphQLRequestData({ access_token, variables, doc_id }) {
   return `access_token=${access_token}&variables=${variables}&doc_id=${doc_id}`;
 }
 
-function createLoginNotice(suffixText) {
+function createLoginNotice(suffixText, onLoginSuccess) {
   const notice = document.createElement("div");
   notice.className = "no-dlc-message";
   notice.appendChild(document.createTextNode("Not logged into "));
@@ -295,7 +347,31 @@ function createLoginNotice(suffixText) {
   link.target = "_blank";
   link.textContent = "secure.oculus.com";
   notice.appendChild(link);
-  notice.appendChild(document.createTextNode(suffixText));
+  notice.appendChild(document.createTextNode(suffixText + " "));
+
+  const loginLink = document.createElement("a");
+  loginLink.className = "custom-link";
+  loginLink.href = "#";
+  loginLink.textContent = "Log in";
+  let isLoggingIn = false;
+  loginLink.addEventListener("click", async (e) => {
+    e.preventDefault();
+    if (isLoggingIn) return;
+    isLoggingIn = true;
+    loginLink.textContent = "Logging in...";
+    const token = await requestOculusLogin();
+    isLoggingIn = false;
+    if (token) {
+      hasValidUserToken = true;
+      channelDataCache = null;
+      dlcDataCache = null;
+      versionDataCache = {};
+      if (onLoginSuccess) onLoginSuccess();
+    } else {
+      loginLink.textContent = "Log in";
+    }
+  });
+  notice.appendChild(loginLink);
   return notice;
 }
 
@@ -307,7 +383,11 @@ function displayDLCs(header, content) {
   if (!hasValidUserToken) {
     header.appendChild(
       createLoginNotice(
-        ". Log in to download DLCs and see which ones you own.",
+        ". Sign in to download DLCs and see which ones you own.",
+        async () => {
+          await fetchDLCData();
+          displayDLCs(header, content);
+        },
       ),
     );
   }
@@ -478,6 +558,7 @@ function createChannelDropdownToggle(header, versions) {
       header.appendChild(
         createLoginNotice(
           ". Only the LIVE channel is shown, and you'll need to log in to download.",
+          () => displayDowngradeOptions(header, versions),
         ),
       );
     }
@@ -718,9 +799,8 @@ function createVersion(parentContainer, version, changeLog, id, obb, versionCode
 }
 
 async function downloadBuild(binaryId, versionCode, obbId) {
-  chrome.runtime.sendMessage("Me want cookie!", async (response) => {
-    accessToken = response;
-    if (accessToken) {
+  accessToken = await ensureAccessToken();
+  if (accessToken) {
       try {
         const manifestResponse = await fetch(getManifestURI(binaryId));
         if (manifestResponse.status === 200) {
@@ -945,7 +1025,6 @@ async function downloadBuild(binaryId, versionCode, obbId) {
 
       showModal("No access_token found", customContent);
     }
-  });
 }
 
 function findMatchingBinary(response, binaryId, versionCode) {
