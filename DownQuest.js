@@ -3,10 +3,13 @@ let accessToken = "";
 let hasValidUserToken = false;
 let silentLoginPromise = null;
 let applicationID = null;
+let appPlatform = null;
+let latestSupportedBinary = null;
 let dlcs = [];
 let channelDataCache = null;
 let dlcDataCache = null;
 let versionDataCache = {};
+let binaryAssetsCache = {};
 let currentUrl = "";
 
 let isDragging = false;
@@ -28,9 +31,12 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 function handleURLChange(newUrl) {
   if (newUrl !== currentUrl) {
     currentUrl = newUrl;
+    appPlatform = null;
+    latestSupportedBinary = null;
     channelDataCache = null;
     dlcDataCache = null;
     versionDataCache = {};
+    binaryAssetsCache = {};
     clearExistingButtons();
   }
 
@@ -308,7 +314,19 @@ async function fetchChannelData() {
       variables: JSON.stringify({ applicationID }),
       doc_id: "3828663700542720",
     });
-    const nodes = response?.data?.node?.release_channels?.nodes || [];
+    const appNode = response?.data?.node;
+    appPlatform = appNode?.platform || null;
+    const nodes = appNode?.release_channels?.nodes || [];
+    const primaryChannel =
+      nodes.find((node) => node.channel_name === "LIVE") || nodes[0];
+    const latestBin = primaryChannel?.latest_supported_binary;
+    if (latestBin && latestBin.id) {
+      latestSupportedBinary = {
+        id: latestBin.id,
+        version: latestBin.version || "",
+        versionCode: latestBin.version_code ?? null,
+      };
+    }
     channelDataCache = nodes.map((node) => ({
       id: node.id,
       name: node.channel_name,
@@ -1116,6 +1134,219 @@ function findMatchingBinary(response, binaryId, versionCode) {
   return byVersion.length === 1 ? byVersion[0] : null;
 }
 
+function isDuplicateApkAsset(assetFileName, assetSize, mainBinary) {
+  if (!mainBinary || !assetFileName) return false;
+  if (!assetFileName.toLowerCase().endsWith(".apk")) return false;
+  if (mainBinary.fileName && assetFileName !== mainBinary.fileName) {
+    return false;
+  }
+  return (
+    mainBinary.size > 0 &&
+    Number(assetSize) > 0 &&
+    Number(assetSize) === Number(mainBinary.size)
+  );
+}
+
+function normalizeBinaryDetailsNode(node, fallbackBinaryId) {
+  const mainId = String(node.id || fallbackBinaryId);
+  const mainBinary = {
+    id: mainId,
+    fileName: node.file_name || null,
+    size: Number(node.size) || 0,
+    uri: node.uri || null,
+  };
+  const obbNode = node.obb_binary;
+  const obbBinary =
+    obbNode && obbNode.id
+      ? {
+          id: String(obbNode.id),
+          fileName: obbNode.file_name || null,
+          size: Number(obbNode.size) || 0,
+          uri: obbNode.uri || null,
+        }
+      : null;
+
+  const seenIds = new Set([mainId]);
+  if (obbBinary) seenIds.add(obbBinary.id);
+
+  const rawAssets = node.asset_files?.nodes || [];
+  const assets = [];
+  rawAssets.forEach((item) => {
+    if (!item) return;
+    const id = item.id ? String(item.id) : extractAssetId(item.uri);
+    if (id && seenIds.has(id)) return;
+    if (id) seenIds.add(id);
+
+    if (isDuplicateApkAsset(item.file_name, item.size, mainBinary)) return;
+
+    const isDlc =
+      Boolean(item.iap_item) || item.asset_file_type === "STORE";
+    assets.push({
+      id,
+      fileName: item.file_name || (id ? `asset_${id}` : "asset"),
+      size: Number(item.size) || 0,
+      uri: item.uri || (id ? `https://securecdn.oculus.com/binaries/download/?id=${id}` : null),
+      isRequired: isDlc ? false : Boolean(item.is_required),
+      isDlc,
+      assetFileType: item.asset_file_type || "DEFAULT",
+    });
+  });
+
+  return {
+    source: "binary_details",
+    mainBinary,
+    obbBinary,
+    assets,
+    storeOnly: false,
+  };
+}
+
+function normalizeFallbackAssets({
+  moreNode,
+  infoBinary,
+  binaryId,
+  obbId,
+  knownDlcAssetIds,
+}) {
+  const mainId = String(moreNode?.id || infoBinary?.id || binaryId);
+  const mainBinary = {
+    id: mainId,
+    fileName: moreNode?.file_name || null,
+    size: Number(moreNode?.size) || 0,
+    uri: moreNode?.uri || null,
+  };
+
+  const obbNode = moreNode?.obb_binary;
+  const obbBinary =
+    obbNode && obbNode.id
+      ? {
+          id: String(obbNode.id),
+          fileName: obbNode.file_name || null,
+          size: Number(obbNode.size) || 0,
+          uri: obbNode.uri || null,
+        }
+      : obbId
+        ? { id: String(obbId), fileName: null, size: 0, uri: null }
+        : null;
+
+  const defaultCount = moreNode?.defaultAssetFileCount?.count_up_to;
+  const langCount = moreNode?.languagePackAssetFileCount?.count_up_to;
+  const storeCount = moreNode?.storeAssetFileCount?.count_up_to;
+  const storeOnly =
+    defaultCount === 0 && langCount === 0 && Number(storeCount) > 0;
+
+  const seenIds = new Set([mainId]);
+  if (obbBinary) seenIds.add(obbBinary.id);
+
+  const edges = infoBinary?.asset_files?.edges || [];
+  const assets = [];
+  edges.forEach((edge) => {
+    const item = edge?.node;
+    if (!item?.uri) return;
+    const id = extractAssetId(item.uri);
+    if (id && seenIds.has(id)) return;
+    if (id) seenIds.add(id);
+
+    if (isDuplicateApkAsset(item.file_name, item.size, mainBinary)) return;
+
+    const isKnownDlc = id && knownDlcAssetIds && knownDlcAssetIds.has(id);
+    const isDlc = storeOnly || Boolean(isKnownDlc);
+    assets.push({
+      id,
+      fileName: item.file_name || (id ? `asset_${id}` : "asset"),
+      size: Number(item.size) || 0,
+      uri: item.uri,
+      isRequired: !isDlc,
+      isDlc,
+      assetFileType: isDlc ? "STORE" : "DEFAULT",
+    });
+  });
+
+  return {
+    source: "fallback",
+    mainBinary,
+    obbBinary,
+    assets,
+    storeOnly,
+  };
+}
+
+async function fetchBinaryAssets(binaryId, versionCode, obbId, token) {
+  if (!binaryId || !token) return null;
+  const cacheKey = String(binaryId);
+  if (binaryAssetsCache[cacheKey]) {
+    return binaryAssetsCache[cacheKey];
+  }
+
+  // Primary query: returns is_required and asset_file_type for each asset
+  try {
+    const detailsReq = buildGraphQLRequestData({
+      access_token: token,
+      variables: JSON.stringify({ binaryID: String(binaryId) }),
+      doc_id: "4734929166632773",
+    });
+    const detailsResp = await sendGraphQLRequest(detailsReq, {
+      silentAuthError: true,
+    });
+    if (detailsResp?.data?.node && !detailsResp.errors) {
+      const normalized = normalizeBinaryDetailsNode(
+        detailsResp.data.node,
+        binaryId,
+      );
+      binaryAssetsCache[cacheKey] = normalized;
+      return normalized;
+    }
+  } catch (error) {
+    console.info("Binary details query failed, using fallback:", error);
+  }
+
+  // Fallback for binaries with many IAP nodes (e.g. Beat Saber)
+  const moreDetailsPromise = sendGraphQLRequest(
+    buildGraphQLRequestData({
+      access_token: token,
+      variables: JSON.stringify({ binaryID: String(binaryId) }),
+      doc_id: "24072064135771905",
+    }),
+    { silentAuthError: true },
+  )
+    .then((resp) => (resp && !resp.errors ? resp.data?.node || null : null))
+    .catch(() => null);
+
+  const infoPromise =
+    versionCode != null && applicationID
+      ? sendGraphQLRequest(
+          buildAppBinaryInfoRequestData(applicationID, versionCode, token),
+          { silentAuthError: true },
+        )
+          .then((resp) => findMatchingBinary(resp, binaryId, versionCode))
+          .catch(() => null)
+      : Promise.resolve(null);
+
+  const [moreNode, infoBinary] = await Promise.all([
+    moreDetailsPromise,
+    infoPromise,
+  ]);
+  if (!moreNode && !infoBinary) {
+    return null;
+  }
+
+  const knownDlcAssetIds = new Set(
+    (dlcs || [])
+      .filter((d) => d && d[0] === "asset" && d[3])
+      .map((d) => String(d[3])),
+  );
+
+  const normalized = normalizeFallbackAssets({
+    moreNode,
+    infoBinary,
+    binaryId,
+    obbId,
+    knownDlcAssetIds,
+  });
+  binaryAssetsCache[cacheKey] = normalized;
+  return normalized;
+}
+
 function extractAssetId(uri) {
   try {
     return new URL(uri).searchParams.get("id");
@@ -1135,8 +1366,8 @@ function extractFileNameFromDisposition(disposition) {
   return match ? decodeURIComponent(match[1].trim()) : null;
 }
 
-function buildAppBinaryInfoRequestData(appId, versionCode) {
-  return `access_token=${accessToken}&doc=query ($params: AppBinaryInfoArgs!) { app_binary_info(args: $params) { info { binary { ... on AndroidBinary { id package_name version_code asset_files { edges { node { ... on AssetFile { file_name uri size } } } } } } } }}&variables={\"params\":{\"app_params\":[{\"app_id\":\"${appId}\",\"version_code\":\"${versionCode}\"}]}}`;
+function buildAppBinaryInfoRequestData(appId, versionCode, token = accessToken) {
+  return `access_token=${token}&doc=query ($params: AppBinaryInfoArgs!) { app_binary_info(args: $params) { info { binary { ... on AndroidBinary { id package_name version_code asset_files { edges { node { ... on AssetFile { file_name uri size } } } } } } } }}&variables={\"params\":{\"app_params\":[{\"app_id\":\"${appId}\",\"version_code\":\"${versionCode}\"}]}}`;
 }
 
 async function probeDownloadHeader(uri, important) {
