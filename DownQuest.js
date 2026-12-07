@@ -199,6 +199,54 @@ function requestOculusLogin({ forceRefresh = false, silent = false } = {}) {
   });
 }
 
+function hasDownloadsPermission() {
+  return new Promise((resolve) => {
+    chrome.runtime.sendMessage({ message: "hasDownloadsPermission" }, (res) => {
+      if (chrome.runtime.lastError) {
+        resolve(false);
+        return;
+      }
+      resolve(Boolean(res?.granted));
+    });
+  });
+}
+
+function requestDownloadsPermission() {
+  return new Promise((resolve) => {
+    chrome.runtime.sendMessage(
+      { message: "requestDownloadsPermission" },
+      (res) => {
+        if (chrome.runtime.lastError) {
+          resolve(false);
+          return;
+        }
+        resolve(Boolean(res?.granted));
+      },
+    );
+  });
+}
+
+function downloadFilesViaAPI(files) {
+  return new Promise((resolve) => {
+    chrome.runtime.sendMessage(
+      {
+        message: "downloadFiles",
+        files: files.map((file) => ({
+          url: file.url,
+          filename: file.filename || null,
+        })),
+      },
+      (res) => {
+        if (chrome.runtime.lastError) {
+          resolve({ ok: false, started: 0, failed: files.length });
+          return;
+        }
+        resolve(res || { ok: false, started: 0, failed: files.length });
+      },
+    );
+  });
+}
+
 async function ensureAccessToken({ forceRefresh = false } = {}) {
   let token = forceRefresh ? null : await getUserAccessToken();
   if (token) return token;
@@ -943,11 +991,13 @@ async function downloadBuild(binaryId, versionCode, obbId) {
           showModal("Downloading...", customContent, false);
         } else {
           console.info("Probably a mobile build (or not purchased)");
-          if (obbId != null) {
-            openURI(getDownloadURI(obbId), true);
-          }
           if (versionCode == null) {
-            openURI(getDownloadURI(binaryId), true);
+            const singleFiles = [];
+            if (obbId != null) {
+              singleFiles.push({ url: getDownloadURI(obbId), important: true });
+            }
+            singleFiles.push({ url: getDownloadURI(binaryId), important: true });
+            await downloadMobileFiles(singleFiles);
             return;
           }
           const requestData = buildAppBinaryInfoRequestData(
@@ -961,46 +1011,71 @@ async function downloadBuild(binaryId, versionCode, obbId) {
                 binaryId,
                 versionCode,
               );
-              if (binary != null) {
-                const edges = binary.asset_files?.edges || [];
-                if (edges.length < 1) {
-                  openURI(getDownloadURI(binary.id), true);
-                } else {
-                  const mainFile = await openURI(
-                    getDownloadURI(binary.id),
-                    true,
-                  );
-                  const seenIds = new Set([String(binary.id)]);
-                  if (obbId != null) seenIds.add(String(obbId));
+              const mainBinaryId = binary != null ? binary.id : binaryId;
+              const mainUrl = getDownloadURI(mainBinaryId);
+              const mainFile = await probeDownloadHeader(mainUrl, true);
+              if (!mainFile) return;
 
-                  edges.forEach((edge) => {
-                    const node = edge?.node;
-                    if (!node?.uri) return;
+              const filesToDownload = [
+                {
+                  url: mainUrl,
+                  filename: mainFile.fileName,
+                  important: true,
+                  alreadyVerified: true,
+                },
+              ];
 
-                    const assetId = extractAssetId(node.uri);
-                    if (assetId && seenIds.has(assetId)) return;
-                    if (assetId) seenIds.add(assetId);
-
-                    if (
-                      mainFile &&
-                      node.file_name &&
-                      node.file_name.toLowerCase().endsWith(".apk") &&
-                      node.file_name === mainFile.fileName &&
-                      String(node.size) === String(mainFile.contentLength)
-                    ) {
-                      return;
-                    }
-
-                    openURI(appendAccessToken(node.uri, accessToken), false);
-                  });
-                }
-              } else {
-                openURI(getDownloadURI(binaryId), true);
+              if (obbId != null) {
+                filesToDownload.push({
+                  url: getDownloadURI(obbId),
+                  important: true,
+                });
               }
+
+              const edges = binary?.asset_files?.edges || [];
+              const seenIds = new Set([String(mainBinaryId)]);
+              if (obbId != null) seenIds.add(String(obbId));
+
+              edges.forEach((edge) => {
+                const node = edge?.node;
+                if (!node?.uri) return;
+
+                const assetId = extractAssetId(node.uri);
+                if (assetId && seenIds.has(assetId)) return;
+                if (assetId) seenIds.add(assetId);
+
+                if (
+                  node.file_name &&
+                  node.file_name.toLowerCase().endsWith(".apk") &&
+                  node.file_name === mainFile.fileName &&
+                  String(node.size) === String(mainFile.contentLength)
+                ) {
+                  return;
+                }
+
+                filesToDownload.push({
+                  url: appendAccessToken(node.uri, accessToken),
+                  filename: node.file_name || null,
+                  important: false,
+                });
+              });
+
+              await downloadMobileFiles(filesToDownload);
             })
-            .catch((error) => {
+            .catch(async (error) => {
               console.error("Failed to fetch app binary info:", error);
-              openURI(getDownloadURI(binaryId), true);
+              const fallbackFiles = [];
+              if (obbId != null) {
+                fallbackFiles.push({
+                  url: getDownloadURI(obbId),
+                  important: true,
+                });
+              }
+              fallbackFiles.push({
+                url: getDownloadURI(binaryId),
+                important: true,
+              });
+              await downloadMobileFiles(fallbackFiles);
             });
         }
       } catch (error) {
@@ -1064,7 +1139,7 @@ function buildAppBinaryInfoRequestData(appId, versionCode) {
   return `access_token=${accessToken}&doc=query ($params: AppBinaryInfoArgs!) { app_binary_info(args: $params) { info { binary { ... on AndroidBinary { id package_name version_code asset_files { edges { node { ... on AssetFile { file_name uri size } } } } } } } }}&variables={\"params\":{\"app_params\":[{\"app_id\":\"${appId}\",\"version_code\":\"${versionCode}\"}]}}`;
 }
 
-async function openURI(uri, important) {
+async function probeDownloadHeader(uri, important) {
   try {
     const response = await fetch(uri, {
       method: "HEAD",
@@ -1072,32 +1147,117 @@ async function openURI(uri, important) {
     });
 
     if (response.ok) {
-      window.open(uri, "_blank");
       return {
         fileName: extractFileNameFromDisposition(
           response.headers.get("content-disposition"),
         ),
         contentLength: response.headers.get("content-length"),
       };
-    } else {
-      console.info(
-        "Couldn't access download link because you probably haven't purchased it",
-      );
-      if (important) {
-        const customContent = (header, _) => {
-          const headerText = document.createTextNode(
-            "It seems like DownQuest wasn't able to generate all required download links. This is most likely the case because you don't own the content or have been logged out.",
-          );
-          header.appendChild(headerText);
-        };
-        showModal("Info", customContent);
-      }
-      return null;
     }
+
+    console.info(
+      "Couldn't access download link because you probably haven't purchased it",
+    );
+    if (important) {
+      showDownloadAccessErrorModal();
+    }
+    return null;
   } catch (error) {
     console.error("Network error:", error);
     return null;
   }
+}
+
+function showDownloadAccessErrorModal() {
+  showModal("Info", (header) => {
+    header.appendChild(
+      document.createTextNode(
+        "It seems like DownQuest wasn't able to generate all required download links. This is most likely the case because you don't own the content or have been logged out.",
+      ),
+    );
+  });
+}
+
+function openFilesInTabs(files) {
+  files.forEach((file) => {
+    if (file.alreadyVerified) {
+      window.open(file.url, "_blank");
+    } else {
+      openURI(file.url, Boolean(file.important));
+    }
+  });
+}
+
+async function downloadMobileFiles(files) {
+  if (!files || files.length === 0) return;
+
+  if (files.length === 1) {
+    const file = files[0];
+    if (!file.alreadyVerified) {
+      const info = await probeDownloadHeader(file.url, Boolean(file.important));
+      if (!info) return;
+      if (!file.filename && info.fileName) file.filename = info.fileName;
+      file.alreadyVerified = true;
+    }
+    if (await hasDownloadsPermission()) {
+      const res = await downloadFilesViaAPI([file]);
+      if (res.ok) return;
+    }
+    window.open(file.url, "_blank");
+    return;
+  }
+
+  if (await hasDownloadsPermission()) {
+    const res = await downloadFilesViaAPI(files);
+    if (res.ok) return;
+    openFilesInTabs(files);
+    return;
+  }
+
+  showModal("Download multiple files", (header, content, closeModal) => {
+    header.textContent = `This build has ${files.length} files. Allowing browser downloads lets DownQuest download them directly without getting blocked by the popup blocker.`;
+
+    const actions = document.createElement("div");
+    actions.className = "downgrade-section";
+    actions.style.display = "flex";
+    actions.style.gap = "10px";
+
+    const allowBtn = document.createElement("button");
+    allowBtn.className = "custom-button";
+    allowBtn.textContent = "Allow and download";
+    allowBtn.addEventListener("click", () => {
+      // Request synchronously inside click handler to keep the user gesture
+      const permPromise = requestDownloadsPermission();
+      closeModal();
+      permPromise.then(async (granted) => {
+        if (granted) {
+          const res = await downloadFilesViaAPI(files);
+          if (res.ok) return;
+        }
+        openFilesInTabs(files);
+      });
+    });
+
+    const tabsBtn = document.createElement("button");
+    tabsBtn.className = "custom-button";
+    tabsBtn.textContent = "Use tabs instead";
+    tabsBtn.addEventListener("click", () => {
+      closeModal();
+      openFilesInTabs(files);
+    });
+
+    actions.appendChild(allowBtn);
+    actions.appendChild(tabsBtn);
+    content.appendChild(actions);
+  });
+}
+
+async function openURI(uri, important) {
+  const info = await probeDownloadHeader(uri, important);
+  if (info) {
+    window.open(uri, "_blank");
+  }
+  return info;
 }
 
 function createProgressIndicator(parent) {
