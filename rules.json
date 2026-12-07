@@ -23,8 +23,8 @@
       ]
     },
     "condition": {
-      "urlFilter": "securecdn.oculus.com",
-      "domains": ["meta.com"]
+      "regexFilter": "^https://securecdn(-[a-z0-9-]+)?\\.oculus\\.com/",
+      "initiatorDomains": ["meta.com"]
     }
   },
   {
@@ -39,8 +39,8 @@
       ]
     },
     "condition": {
-      "urlFilter": "securecdn.oculus.com",
-      "domains": ["meta.com"]
+      "regexFilter": "^https://securecdn(-[a-z0-9-]+)?\\.oculus\\.com/",
+      "initiatorDomains": ["meta.com"]
     }
   }
 ]
