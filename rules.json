@@ -19,6 +19,11 @@
           "header": "Access-Control-Allow-Headers",
           "operation": "set",
           "value": "*"
+        },
+        {
+          "header": "Access-Control-Expose-Headers",
+          "operation": "set",
+          "value": "Content-Disposition, Content-Length"
         }
       ]
     },

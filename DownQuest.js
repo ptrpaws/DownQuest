@@ -875,7 +875,7 @@ async function downloadBuild(binaryId, versionCode, obbId) {
             versionCode,
           );
           sendGraphQLRequest(requestData)
-            .then((response) => {
+            .then(async (response) => {
               const binary = findMatchingBinary(
                 response,
                 binaryId,
@@ -886,10 +886,32 @@ async function downloadBuild(binaryId, versionCode, obbId) {
                 if (edges.length < 1) {
                   openURI(getDownloadURI(binary.id), true);
                 } else {
-                  openURI(getDownloadURI(binary.id), true);
+                  const mainFile = await openURI(
+                    getDownloadURI(binary.id),
+                    true,
+                  );
+                  const seenIds = new Set([String(binary.id)]);
+                  if (obbId != null) seenIds.add(String(obbId));
+
                   edges.forEach((edge) => {
-                    if (!edge?.node?.uri) return;
-                    openURI(appendAccessToken(edge.node.uri, accessToken), false);
+                    const node = edge?.node;
+                    if (!node?.uri) return;
+
+                    const assetId = extractAssetId(node.uri);
+                    if (assetId && seenIds.has(assetId)) return;
+                    if (assetId) seenIds.add(assetId);
+
+                    if (
+                      mainFile &&
+                      node.file_name &&
+                      node.file_name.toLowerCase().endsWith(".apk") &&
+                      node.file_name === mainFile.fileName &&
+                      String(node.size) === String(mainFile.contentLength)
+                    ) {
+                      return;
+                    }
+
+                    openURI(appendAccessToken(node.uri, accessToken), false);
                   });
                 }
               } else {
@@ -940,9 +962,23 @@ function findMatchingBinary(response, binaryId, versionCode) {
   return byVersion.length === 1 ? byVersion[0] : null;
 }
 
+function extractAssetId(uri) {
+  try {
+    return new URL(uri).searchParams.get("id");
+  } catch {
+    return null;
+  }
+}
+
 function appendAccessToken(uri, token) {
   const separator = uri.includes("?") ? "&" : "?";
   return `${uri}${separator}access_token=${token}`;
+}
+
+function extractFileNameFromDisposition(disposition) {
+  if (!disposition) return null;
+  const match = disposition.match(/filename\*?=(?:UTF-8'')?"?([^";]+)"?/i);
+  return match ? decodeURIComponent(match[1].trim()) : null;
 }
 
 function buildAppBinaryInfoRequestData(appId, versionCode) {
@@ -958,6 +994,12 @@ async function openURI(uri, important) {
 
     if (response.ok) {
       window.open(uri, "_blank");
+      return {
+        fileName: extractFileNameFromDisposition(
+          response.headers.get("content-disposition"),
+        ),
+        contentLength: response.headers.get("content-length"),
+      };
     } else {
       console.info(
         "Couldn't access " + uri + " because you probably haven't purchased it",
@@ -971,9 +1013,11 @@ async function openURI(uri, important) {
         };
         showModal("Info", customContent);
       }
+      return null;
     }
   } catch (error) {
     console.error("Network error:", error);
+    return null;
   }
 }
 
