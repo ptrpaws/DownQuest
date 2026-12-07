@@ -1,5 +1,6 @@
 const oculusStoreAccessToken = "OC|752908224809889|";
 let accessToken = "";
+let hasValidUserToken = false;
 let applicationID = null;
 let dlcs = [];
 let channelDataCache = null;
@@ -143,30 +144,75 @@ function createFloatingButtons() {
 }
 
 async function handleDLCButtonClick() {
+  if (!hasValidUserToken && (await getUserAccessToken())) {
+    dlcDataCache = null;
+  }
   if (!dlcDataCache) await fetchDLCData();
 }
 
 async function handleDowngradeButtonClick() {
+  if (!hasValidUserToken && (await getUserAccessToken())) {
+    channelDataCache = null;
+    versionDataCache = {};
+  }
   if (!channelDataCache) await fetchChannelData();
+}
+
+function getUserAccessToken() {
+  return new Promise((resolve) => {
+    chrome.runtime.sendMessage("Me want cookie!", (response) => {
+      if (chrome.runtime.lastError) {
+        resolve(null);
+        return;
+      }
+      resolve(response || null);
+    });
+  });
+}
+
+async function sendGraphQLWithFallback({ variables, doc_id }) {
+  const userToken = await getUserAccessToken();
+  if (userToken) {
+    try {
+      const requestData = buildGraphQLRequestData({
+        access_token: userToken,
+        variables,
+        doc_id,
+      });
+      const response = await sendGraphQLRequest(requestData, {
+        silentAuthError: true,
+      });
+      if (response && !response.errors) {
+        hasValidUserToken = true;
+        return response;
+      }
+    } catch (error) {
+      console.info("User token failed, falling back to public store token.");
+    }
+  }
+
+  hasValidUserToken = false;
+  const fallbackData = buildGraphQLRequestData({
+    access_token: oculusStoreAccessToken,
+    variables,
+    doc_id,
+  });
+  return sendGraphQLRequest(fallbackData);
 }
 
 async function fetchChannelData() {
   if (channelDataCache) return channelDataCache;
 
-  const requestData = buildGraphQLRequestData({
-    access_token: oculusStoreAccessToken,
-    variables: JSON.stringify({ applicationID }),
-    doc_id: "3828663700542720",
-  });
-
   try {
-    const response = await sendGraphQLRequest(requestData);
-    channelDataCache = response.data.node.release_channels.nodes.map(
-      (node) => ({
-        id: node.id,
-        name: node.channel_name,
-      }),
-    );
+    const response = await sendGraphQLWithFallback({
+      variables: JSON.stringify({ applicationID }),
+      doc_id: "3828663700542720",
+    });
+    const nodes = response?.data?.node?.release_channels?.nodes || [];
+    channelDataCache = nodes.map((node) => ({
+      id: node.id,
+      name: node.channel_name,
+    }));
 
     await Promise.all(
       channelDataCache.map((channel) => fetchVersions(channel.id)),
@@ -190,17 +236,14 @@ async function fetchDLCData() {
     return;
   }
 
-  const requestData = buildGraphQLRequestData({
-    access_token: oculusStoreAccessToken,
-    variables: JSON.stringify({
-      id: applicationID,
-      first: 10000,
-    }),
-    doc_id: "3853229151363174",
-  });
-
   try {
-    const response = await sendGraphQLRequest(requestData);
+    const response = await sendGraphQLWithFallback({
+      variables: JSON.stringify({
+        id: applicationID,
+        first: 10000,
+      }),
+      doc_id: "3853229151363174",
+    });
     const iapItemsContainer = response?.data?.node?.latest_supported_binary?.firstIapItems;
 
     if (!iapItemsContainer || !Array.isArray(iapItemsContainer.edges)) {
@@ -213,18 +256,20 @@ async function fetchDLCData() {
     dlcs = iapItemsContainer.edges.map(
       (edge) => {
         const node = edge.node;
+        const owned = Boolean(node.is_viewer_entitled);
         if (node.latest_supported_asset_file) {
           return [
             "asset",
             node.id,
             node.display_name,
             node.latest_supported_asset_file.id,
+            owned,
           ];
         } else if (node.bundle_items) {
           const bundle = node.bundle_items.edges.map((bundleEdge) => bundleEdge.node.id);
-          return ["bundle", node.id, node.display_name, bundle];
+          return ["bundle", node.id, node.display_name, bundle, owned];
         } else {
-          return [null, node.id, node.display_name];
+          return [null, node.id, node.display_name, null, owned];
         }
       },
     );
@@ -240,9 +285,31 @@ function buildGraphQLRequestData({ access_token, variables, doc_id }) {
   return `access_token=${access_token}&variables=${variables}&doc_id=${doc_id}`;
 }
 
+function createLoginNotice(suffixText) {
+  const notice = document.createElement("div");
+  notice.className = "no-dlc-message";
+  notice.appendChild(document.createTextNode("Not logged into "));
+  const link = document.createElement("a");
+  link.className = "custom-link";
+  link.href = "https://secure.oculus.com";
+  link.target = "_blank";
+  link.textContent = "secure.oculus.com";
+  notice.appendChild(link);
+  notice.appendChild(document.createTextNode(suffixText));
+  return notice;
+}
+
 function displayDLCs(header, content) {
+  header.textContent = "";
   while (content.firstChild) {
     content.removeChild(content.firstChild);
+  }
+  if (!hasValidUserToken) {
+    header.appendChild(
+      createLoginNotice(
+        ". Log in to download DLCs and see which ones you own.",
+      ),
+    );
   }
   const dlcSection = document.createElement("div");
   dlcSection.className = "dlc-list";
@@ -262,6 +329,11 @@ function displayDLCs(header, content) {
       const infoDiv = document.createElement("div");
       infoDiv.className = "list-item-info";
       infoDiv.textContent = dlc[2] || `DLC ID: ${dlc[1]}`;
+      if (hasValidUserToken && dlc[4]) {
+        const ownedSpan = document.createElement("span");
+        ownedSpan.textContent = "Owned";
+        infoDiv.appendChild(ownedSpan);
+      }
       dlcItem.appendChild(infoDiv);
 
       const downloadButton = createDownloadButton(dlc);
@@ -402,6 +474,13 @@ function createChannelDropdownToggle(header, versions) {
     });
 
     header.appendChild(dropdown);
+    if (!hasValidUserToken) {
+      header.appendChild(
+        createLoginNotice(
+          ". Only the LIVE channel is shown, and you'll need to log in to download.",
+        ),
+      );
+    }
   }).catch(error => {
     console.error("Error setting up channel dropdown:", error);
     while (versions.firstChild) {
@@ -479,14 +558,11 @@ async function fetchVersions(channelId, versionsContainer = null) {
     versionsContainer.appendChild(loadingMsg);
   }
 
-  const requestData = buildGraphQLRequestData({
-    access_token: oculusStoreAccessToken,
-    variables: JSON.stringify({ releaseChannelID: channelId }),
-    doc_id: "3973666182694273",
-  });
-
   try {
-    const response = await sendGraphQLRequest(requestData);
+    const response = await sendGraphQLWithFallback({
+      variables: JSON.stringify({ releaseChannelID: channelId }),
+      doc_id: "3973666182694273",
+    });
     const edges = response?.data?.node?.binaries?.edges;
     if (!edges || !Array.isArray(edges)) {
       versionDataCache[channelId] = [];
@@ -554,7 +630,7 @@ function displayVersions(versionList, versionsContainer) {
   }
 }
 
-function sendGraphQLRequest(requestData) {
+function sendGraphQLRequest(requestData, { silentAuthError = false } = {}) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     const graphURI = "https://graph.oculus.com/graphql";
@@ -569,20 +645,22 @@ function sendGraphQLRequest(requestData) {
           try {
             const errorResponse = JSON.parse(xhr.responseText);
             if (errorResponse.error && errorResponse.error.code === 190) {
-              showModal("Session Error", (header, _) => {
-                const headerText1 = document.createTextNode(
-                  "Error validating access token. Please log into ",
-                );
-                const headerText3 = document.createTextNode(" and try again.");
-                const link = document.createElement("a");
-                link.className = "custom-link";
-                link.href = "https://secure.oculus.com";
-                link.target = "_blank";
-                link.textContent = "secure.oculus.com";
-                header.appendChild(headerText1);
-                header.appendChild(link);
-                header.appendChild(headerText3);
-              });
+              if (!silentAuthError) {
+                showModal("Session Error", (header, _) => {
+                  const headerText1 = document.createTextNode(
+                    "Error validating access token. Please log into ",
+                  );
+                  const headerText3 = document.createTextNode(" and try again.");
+                  const link = document.createElement("a");
+                  link.className = "custom-link";
+                  link.href = "https://secure.oculus.com";
+                  link.target = "_blank";
+                  link.textContent = "secure.oculus.com";
+                  header.appendChild(headerText1);
+                  header.appendChild(link);
+                  header.appendChild(headerText3);
+                });
+              }
             } else {
               console.error(
                 "Request failed with status:",
