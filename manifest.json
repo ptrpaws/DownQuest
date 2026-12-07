@@ -10,6 +10,7 @@
     "128": "icon128.png"
   },
   "permissions": ["cookies", "declarativeNetRequestWithHostAccess"],
+  "optional_permissions": ["downloads"],
   "host_permissions": ["*://*.oculus.com/*", "*://*.meta.com/*"],
   "declarative_net_request": {
     "rule_resources": [

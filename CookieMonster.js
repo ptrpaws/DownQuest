@@ -29,6 +29,46 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       });
     return true;
   }
+
+  if (message && message.message === "hasDownloadsPermission") {
+    chrome.permissions.contains({ permissions: ["downloads"] }, (granted) => {
+      if (chrome.runtime.lastError) {
+        sendResponse({ granted: false });
+        return;
+      }
+      sendResponse({ granted: Boolean(granted) });
+    });
+    return true;
+  }
+
+  if (message && message.message === "requestDownloadsPermission") {
+    // Must stay synchronous to keep the user gesture alive
+    try {
+      chrome.permissions.request({ permissions: ["downloads"] }, (granted) => {
+        if (chrome.runtime.lastError) {
+          sendResponse({
+            granted: false,
+            error: chrome.runtime.lastError.message,
+          });
+          return;
+        }
+        sendResponse({ granted: Boolean(granted) });
+      });
+    } catch (error) {
+      sendResponse({ granted: false, error: error.message });
+    }
+    return true;
+  }
+
+  if (message && message.message === "downloadFiles") {
+    downloadFilesWithAPI(message.files || [])
+      .then((result) => sendResponse(result))
+      .catch((error) => {
+        console.error("Download batch failed:", error);
+        sendResponse({ ok: false, started: 0, failed: (message.files || []).length });
+      });
+    return true;
+  }
 });
 
 function getCookies(domain, name, callback) {
@@ -41,6 +81,63 @@ function getCookieAsync(domain, name) {
   return new Promise((resolve) => {
     getCookies(domain, name, resolve);
   });
+}
+
+function sanitizeDownloadFilename(rawName) {
+  if (!rawName || typeof rawName !== "string") return null;
+  const segments = rawName
+    .replace(/\\/g, "/")
+    .split("/")
+    .map((part) => part.replace(/[<>:"|?*\x00-\x1f]/g, "_").trim())
+    .filter((part) => part && part !== "." && part !== "..");
+  return segments.length > 0 ? segments.join("/") : null;
+}
+
+function downloadSingleFile(file) {
+  return new Promise((resolve) => {
+    const options = {
+      url: file.url,
+      conflictAction: "uniquify",
+    };
+    const safeName = sanitizeDownloadFilename(file.filename);
+    if (safeName) {
+      options.filename = safeName;
+    }
+
+    chrome.downloads.download(options, (downloadId) => {
+      if (chrome.runtime.lastError || downloadId == null) {
+        resolve({
+          ok: false,
+          error: chrome.runtime.lastError?.message || "Download failed to start",
+        });
+        return;
+      }
+      resolve({ ok: true, downloadId });
+    });
+  });
+}
+
+async function downloadFilesWithAPI(files) {
+  if (!chrome.downloads || typeof chrome.downloads.download !== "function") {
+    return { ok: false, reason: "no_permission", started: 0, failed: files.length };
+  }
+
+  let started = 0;
+  let failed = 0;
+  for (const file of files) {
+    if (!file || !file.url) {
+      failed++;
+      continue;
+    }
+    const res = await downloadSingleFile(file);
+    if (res.ok) {
+      started++;
+    } else {
+      failed++;
+      console.warn("Failed to start download:", res.error);
+    }
+  }
+  return { ok: started > 0, started, failed };
 }
 
 function hasMetaAuthCookies() {
