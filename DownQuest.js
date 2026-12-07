@@ -414,7 +414,7 @@ function createChannelDropdownToggle(header, versions) {
   });
 }
 
-const zIndexBase = 1000;
+const zIndexBase = 10010;
 
 function showModal(title, contentFunction, closeable = true) {
   const modalCount = document.querySelectorAll(".custom-modal").length;

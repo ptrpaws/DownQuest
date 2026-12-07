@@ -2,7 +2,7 @@
     position: fixed;
     bottom: 20px;
     right: 20px;
-    z-index: 998;
+    z-index: 10000;
     display: flex;
     gap: 10px;
     cursor: grab;
@@ -21,7 +21,7 @@
     cursor: grabbing;
     opacity: 0.8;
     box-shadow: 0 8px 15px rgba(0, 0, 0, 0.3);
-    z-index: 1050;
+    z-index: 10001;
     background-color: rgba(0, 0, 0, 0.4);
 }
 
